@@ -133,6 +133,8 @@
     const keyboardEl        = document.getElementById('keyboard');
 
     let ws, pc, piano;
+    let pendingCandidates = [];
+    let peerStartPromise = null;
     let realAudioTrack, silentAudioTrack, audioSender;
     let pressingTalk = false, remoteSpeaking = false;
     let midiAccess, midiInputs = [], midiOutputs = [], midiOutDevice, midiInDevice, midiChannel;
@@ -182,9 +184,36 @@
     ['mousedown','touchstart'].forEach(e=>talkBtn.addEventListener(e,pressTalk));
     ['mouseup','mouseleave','touchend','touchcancel'].forEach(e=>talkBtn.addEventListener(e,releaseTalk));
 
+    async function applyRemoteDescription(description) {
+      await pc.setRemoteDescription(new RTCSessionDescription(description));
+      while (pendingCandidates.length) {
+        await pc.addIceCandidate(new RTCIceCandidate(pendingCandidates.shift()));
+      }
+    }
+
+    async function receiveCandidate(candidate) {
+      if (!pc || !pc.remoteDescription) {
+        pendingCandidates.push(candidate);
+        return;
+      }
+      await pc.addIceCandidate(new RTCIceCandidate(candidate));
+    }
+
     function sendMessage(obj) {
       obj.pin = pin;
       ws.send(JSON.stringify(obj));
+    }
+
+    // An offer can arrive before the asynchronous room-stats handler completes.
+    // Share one initialization promise so both paths use the same peer.
+    function ensurePeerConnection() {
+      if (!peerStartPromise) {
+        peerStartPromise = initPeerConnection().catch(err => {
+          peerStartPromise = null;
+          throw err;
+        });
+      }
+      return peerStartPromise;
     }
 
     // Inicializa PeerConnection sin crear oferta
@@ -323,9 +352,9 @@
         switch (msg.type) {
           case 'stats':
             oyentesEl.textContent = `Oyentes conectados: ${msg.clients}`;
-            if (msg.clients >= 2 && !pc) {
+            if (msg.clients >= 2 && !peerStartPromise) {
               estadoEl.textContent = 'Profesor conectado. Configurando llamada…';
-              await initPeerConnection();
+              await ensurePeerConnection();
             }
             break;
           case 'talk':
@@ -336,14 +365,15 @@
             if (msg.pin !== pin) return;
             if (msg.offer) {
               // Al recibir la oferta, contestamos
-              await pc.setRemoteDescription(new RTCSessionDescription(msg.offer));
+              await ensurePeerConnection();
+              await applyRemoteDescription(msg.offer);
               const ans = await pc.createAnswer();
               await pc.setLocalDescription(ans);
               sendMessage({ type: 'signal', answer: pc.localDescription });
             } else if (msg.answer) {
-              await pc.setRemoteDescription(new RTCSessionDescription(msg.answer));
+              await applyRemoteDescription(msg.answer);
             } else if (msg.candidate) {
-              await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+              await receiveCandidate(msg.candidate);
             }
             break;
         }
