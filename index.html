@@ -141,6 +141,7 @@
     let pressingTalk = false, remoteSpeaking = false;
     let midiAccess, midiInputs = [], midiOutputs = [], midiOutDevice, midiInDevice, midiChannel;
     let synth, useVirtual = true;
+    const receivedNotes=new Map(),receivedPedals=new Set(),virtualHeld=new Map(),sentNotes=new Map(),sentPedals=new Set();
 
     function createSilentAudioTrack() {
       const ctx = new (window.AudioContext||window.webkitAudioContext)();
@@ -207,6 +208,7 @@
 
     function resetPeer() {
       const old = pc;
+      releaseReceived();releaseSent();
       pc = null; midiChannel = null; pendingCandidates = []; remoteSpeaking = false;
       peerStartPromise = null;
       if (old) { old.getSenders().forEach(s => s.track?.stop()); old.close(); }
@@ -264,54 +266,79 @@
       await initLocalVideo();
     }
 
-    async function setupMIDI() {
-      midiAccess  = await navigator.requestMIDIAccess();
-      midiInputs  = Array.from(midiAccess.inputs.values());
-      midiOutputs = Array.from(midiAccess.outputs.values());
-
-      // SALIDAS MIDI (reproducir lo que llegue del profe)
-      midiOutSelectCont.innerHTML = '';
-      if (midiOutputs.length) {
-        const sel = document.createElement('select');
-        sel.innerHTML = '<option value="">-- Elige tu teclado digital --</option>';
-        midiOutputs.forEach((o,i)=> sel.innerHTML += `<option value="${i}">${o.name}</option>`);
-        sel.onchange = () => {
-          midiOutDevice = sel.value ? midiOutputs[+sel.value] : null;
-          midiStatus.textContent = midiOutDevice
-            ? `MIDI OUT: ${midiOutDevice.name}`
-            : 'Usando sonido virtual';
-          useVirtual = !midiOutDevice;
-        };
-        midiOutSelectCont.appendChild(sel);
-      } else {
-        midiOutSelectCont.textContent = '(No hay salidas MIDI físicas conectadas)';
-      }
-
-      // ENTRADAS MIDI (enviar al profe)
-      midiInSelectCont.innerHTML = '';
-      if (midiInputs.length) {
-        const selIn = document.createElement('select');
-        selIn.innerHTML = '<option value="">-- Elige entrada MIDI --</option>';
-        midiInputs.forEach((i,k)=> selIn.innerHTML += `<option value="${k}">${i.name}</option>`);
-        selIn.onchange = () => {
-          if (midiInDevice) midiInDevice.onmidimessage = null;
-          midiInDevice = selIn.value ? midiInputs[+selIn.value] : null;
-          if (midiInDevice) {
-            midiInDevice.onmidimessage = ({ data }) => {
-              if (roomCount === 2 && midiChannel && midiChannel.readyState === 'open') {
-                midiChannel.send(JSON.stringify({ data: Array.from(data) }));
-              }
-            };
-            midiSendStatus.textContent = `Enviando MIDI desde: ${midiInDevice.name}`;
-          } else {
-            midiSendStatus.textContent = '';
-          }
-        };
-        midiInSelectCont.appendChild(selIn);
-      } else {
-        midiInSelectCont.textContent = '(No hay entradas MIDI físicas conectadas)';
-      }
+    function midiSend(dev,data){
+      if(!dev||dev.state==='disconnected')return;
+      try{dev.send(new Uint8Array(data));}catch(e){midiStatus.textContent='Salida MIDI no disponible.'}
     }
+    function releaseReceived(){
+      receivedNotes.forEach((n,key)=>{
+        const ch=Number(key.split(':')[0]);midiSend(midiOutDevice,[0x80|ch,n,0]);
+        try{piano?.clearKey(Tone.Frequency(n,'midi').toNote())}catch{}
+      });
+      receivedPedals.forEach(ch=>midiSend(midiOutDevice,[0xB0|ch,64,0]));
+      try{synth?.releaseAll()}catch{}
+      receivedNotes.clear();receivedPedals.clear();virtualHeld.clear();
+    }
+    function sendInput(data){
+      if(roomCount!==2||midiChannel?.readyState!=='open')return;
+      try{
+        midiChannel.send(JSON.stringify({data:Array.from(data)}));
+        const [st,n,v]=data,cmd=st&0xf0,ch=st&15,key=ch+':'+n;
+        if(cmd===0x90&&v>0)sentNotes.set(key,[0x80|ch,n,0]);
+        else if(cmd===0x80||(cmd===0x90&&v===0))sentNotes.delete(key);
+        else if(cmd===0xB0&&n===64){if(v>=64)sentPedals.add(ch);else sentPedals.delete(ch);}
+      }catch{}
+    }
+    function releaseSent(){
+      if(midiChannel?.readyState==='open')try{
+        sentNotes.forEach(data=>midiChannel.send(JSON.stringify({data})));
+        sentPedals.forEach(ch=>midiChannel.send(JSON.stringify({data:[0xB0|ch,64,0]})));
+      }catch{}
+      sentNotes.clear();sentPedals.clear();
+    }
+    async function setupMIDI(){
+      if(!navigator.requestMIDIAccess){midiSendStatus.textContent='Web MIDI no disponible en este navegador.';return;}
+      try{midiAccess=await navigator.requestMIDIAccess({sysex:false});refreshMIDI();midiAccess.onstatechange=refreshMIDI;}
+      catch(e){midiSendStatus.textContent='No se pudo acceder a MIDI. Revisa los permisos.';}
+    }
+    function refreshMIDI(){
+      const oldIn=midiInDevice?.id,oldOut=midiOutDevice?.id;
+      midiInputs=Array.from(midiAccess.inputs.values()).filter(d=>d.state!=='disconnected');
+      midiOutputs=Array.from(midiAccess.outputs.values()).filter(d=>d.state!=='disconnected');
+      function makeSelect(container,list,label,old,auto){
+        container.replaceChildren();const sel=document.createElement('select');sel.setAttribute('aria-label',label);
+        const first=document.createElement('option');first.value='';first.textContent=label;sel.appendChild(first);
+        list.forEach((d,i)=>{const opt=document.createElement('option');opt.value=i;opt.textContent=d.name;sel.appendChild(opt)});
+        const idx=list.findIndex(d=>d.id===old);
+        sel.value=idx>=0?String(idx):auto&&list.length===1?'0':'';
+        container.appendChild(sel);return sel;
+      }
+      const out=makeSelect(midiOutSelectCont,midiOutputs,'-- Elige tu teclado digital --',oldOut,false);
+      out.onchange=()=>{
+        const next=out.value!==''?midiOutputs[+out.value]:null;
+        if(next!==midiOutDevice)releaseReceived();
+        midiOutDevice=next;useVirtual=!next;
+        midiStatus.textContent=next?'MIDI OUT: '+next.name:'Usando sonido virtual';
+        if(useVirtual)setupSampler().catch(()=>{midiStatus.textContent='Toca «Usar sonido virtual» para activar el audio.'});
+      };
+      out.onchange();
+      const input=makeSelect(midiInSelectCont,midiInputs,'-- Elige entrada MIDI --',oldIn,true);
+      input.onchange=()=>{
+        const next=input.value!==''?midiInputs[+input.value]:null;
+        if(next!==midiInDevice)releaseSent();
+        if(midiInDevice)midiInDevice.onmidimessage=null;
+        midiInDevice=next;
+        if(next)next.onmidimessage=({data})=>sendInput(data);
+        midiSendStatus.textContent=next?'Enviando MIDI desde: '+next.name:'Selecciona una entrada MIDI.';
+      };
+      input.onchange();
+    }
+    virtualBtn.addEventListener('click',async()=>{
+      releaseReceived();midiOutDevice=null;useVirtual=true;
+      const sel=midiOutSelectCont.querySelector('select');if(sel)sel.value='';
+      try{await Tone.start();await setupSampler();midiStatus.textContent='Sonido virtual activo';}
+      catch(e){midiStatus.textContent='No se pudo activar el sonido virtual. Toca otra vez.';}
+    });
 
     async function setupSampler() {
       if (synth) return;
@@ -328,33 +355,42 @@
         },
         baseUrl: 'https://tonejs.github.io/audio/salamander/',
         release: 0.4,
-        onload: () => midiStatus.textContent = 'Sonido virtual listo'
+        onload:()=>{if(useVirtual)midiStatus.textContent='Sonido virtual listo';}
       }).toDestination();
     }
 
+    function releaseVirtual(n) {
+      if([...receivedNotes.values(),...virtualHeld.values()].includes(n))return;
+      try{synth?.triggerRelease(Tone.Frequency(n,'midi').toFrequency(),Tone.now())}catch{}
+    }
     function handleMidiMessage(msg) {
-      const [st, note, vel] = msg.data;
-      const cmd = st & 0xf0;
-      const noteName = Tone.Frequency(note, 'midi').toNote();
-
-      if (cmd === 0x90 && vel > 0) {
-        piano.fillKey(noteName);
-      } else if (cmd === 0x80 || (cmd === 0x90 && vel === 0)) {
-        piano.clearKey(noteName);
+      if(!Array.isArray(msg.data)||!msg.data.length)return;
+      const [st,n,v]=msg.data,cmd=st&0xf0,ch=st&15,key=ch+':'+n;
+      const isOn=cmd===0x90&&v>0,isOff=cmd===0x80||(cmd===0x90&&v===0);
+      if(isOn){
+        receivedNotes.set(key,n);virtualHeld.delete(key);
+        try{piano?.fillKey(Tone.Frequency(n,'midi').toNote())}catch{}
+      }else if(isOff){
+        receivedNotes.delete(key);
+        if(![...receivedNotes.values()].includes(n))try{piano?.clearKey(Tone.Frequency(n,'midi').toNote())}catch{}
+      }else if(cmd===0xB0&&n===64){
+        if(v>=64)receivedPedals.add(ch);else receivedPedals.delete(ch);
+      }else if(cmd===0xB0&&[120,123].includes(n)){
+        for(const [k,note] of receivedNotes)if(k.startsWith(ch+':')){receivedNotes.delete(k);try{piano?.clearKey(Tone.Frequency(note,'midi').toNote())}catch{}}
       }
-
-      if (!useVirtual && midiOutDevice) {
-        midiOutDevice.send(new Uint8Array(msg.data));
-      } else {
-        if (!synth) return;
-        const freq = Tone.Frequency(note, 'midi').toFrequency();
-        if (cmd === 0x90 && vel > 0) {
-          synth.triggerAttack(freq, Tone.now(), Math.pow(vel/127,2));
-        } else {
-          synth.triggerRelease(freq, Tone.now());
-        }
+      if(!useVirtual&&midiOutDevice){midiSend(midiOutDevice,msg.data);return;}
+      if(!synth)return;
+      if(isOn){try{synth.triggerAttack(Tone.Frequency(n,'midi').toFrequency(),Tone.now(),Math.pow(v/127,2))}catch{}}
+      else if(isOff){if(receivedPedals.has(ch))virtualHeld.set(key,n);else releaseVirtual(n);}
+      else if(cmd===0xB0&&(n===64&&v<64||[120,121,123].includes(n))){
+        if(n===121)receivedPedals.delete(ch);
+        const notes=new Set();
+        for(const [k,note] of virtualHeld)if(k.startsWith(ch+':')){virtualHeld.delete(k);notes.add(note);}
+        if([120,123].includes(n)){try{synth.releaseAll()}catch{};virtualHeld.clear();}
+        else notes.forEach(releaseVirtual);
       }
     }
+    window.addEventListener('pagehide',()=>{releaseReceived();releaseSent();if(midiInDevice)midiInDevice.onmidimessage=null;});
 
     pinBtn.onclick = () => {
       const v = pinInput.value.trim();
@@ -376,7 +412,7 @@
         estadoEl.textContent = 'Conectado, esperando al profesor…';
         sendMessage({ type: 'ping' });
         setupMIDI();
-        setupSampler();
+        setupSampler().catch(()=>{midiStatus.textContent='Toca «Usar sonido virtual» para activar el audio.'});
       };
       ws.onmessage = ({ data }) => { signalQueue = signalQueue.then(async () => {
         const msg = JSON.parse(typeof data==='string' ? data : await data.text());
