@@ -134,6 +134,8 @@
 
     let ws, pc, piano;
     let pendingCandidates = [];
+    let roomCount = 0;
+    let signalQueue = Promise.resolve();
     let peerStartPromise = null;
     let realAudioTrack, silentAudioTrack, audioSender;
     let pressingTalk = false, remoteSpeaking = false;
@@ -171,13 +173,13 @@
 
     function pressTalk() {
       pressingTalk = true;
-      sendMessage({ type:'talk', speaking:true });
+      sendMessage({ type:'signal', talk:true });
       talkBtn.style.background = 'red';
       updateMicState();
     }
     function releaseTalk() {
       pressingTalk = false;
-      sendMessage({ type:'talk', speaking:false });
+      sendMessage({ type:'signal', talk:false });
       talkBtn.style.background = '';
       updateMicState();
     }
@@ -200,8 +202,36 @@
     }
 
     function sendMessage(obj) {
-      obj.pin = pin;
-      ws.send(JSON.stringify(obj));
+      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({...obj, pin}));
+    }
+
+    function resetPeer() {
+      const old = pc;
+      pc = null; midiChannel = null; pendingCandidates = []; remoteSpeaking = false;
+      peerStartPromise = null;
+      if (old) { old.getSenders().forEach(s => s.track?.stop()); old.close(); }
+      realAudioTrack?.stop(); realAudioTrack = null;
+      audioSender = null;
+      localVideo.srcObject = null; remoteVideo.srcObject = null;
+    }
+
+    function setPeerStatus(connection) {
+      if (pc !== connection) return;
+      if (connection.connectionState === 'connected') {
+        estadoEl.textContent = midiChannel?.readyState === 'open' ? 'Conexión directa establecida. MIDI preparado.' : 'Audio/vídeo conectado; preparando MIDI…';
+      } else if (connection.connectionState === 'failed') {
+        estadoEl.textContent = 'Conexión directa fallida. Algunas redes necesitan un servidor TURN; vuelve a entrar o prueba otra red.';
+      } else if (connection.connectionState === 'disconnected') {
+        estadoEl.textContent = 'Conexión directa interrumpida.';
+      }
+    }
+
+    function bindMidiChannel(channel) {
+      midiChannel = channel;
+      const connection = pc;
+      channel.onopen = () => setPeerStatus(connection);
+      channel.onclose = () => { if (pc === connection) estadoEl.textContent = 'Canal MIDI cerrado.'; };
+      channel.onmessage = ({ data }) => { if (pc === connection && roomCount === 2) handleMidiMessage(JSON.parse(data)); };
     }
 
     // An offer can arrive before the asynchronous room-stats handler completes.
@@ -219,10 +249,11 @@
     // Inicializa PeerConnection sin crear oferta
     async function initPeerConnection() {
       pc = new RTCPeerConnection({ iceServers:[{ urls:'stun:stun.l.google.com:19302' }] });
+      const connection = pc;
+      pc.onconnectionstatechange = () => setPeerStatus(connection);
       // Solo escuchamos canales entrantes (desde el profesor)
       pc.ondatachannel = ev => {
-        midiChannel = ev.channel;
-        midiChannel.onmessage = ({ data }) => handleMidiMessage(JSON.parse(data));
+        bindMidiChannel(ev.channel);
       };
       pc.onicecandidate = ({ candidate }) => {
         if (candidate) sendMessage({ type:'signal', candidate });
@@ -267,7 +298,7 @@
           midiInDevice = selIn.value ? midiInputs[+selIn.value] : null;
           if (midiInDevice) {
             midiInDevice.onmidimessage = ({ data }) => {
-              if (midiChannel && midiChannel.readyState==='open') {
+              if (roomCount === 2 && midiChannel && midiChannel.readyState === 'open') {
                 midiChannel.send(JSON.stringify({ data: Array.from(data) }));
               }
             };
@@ -347,13 +378,17 @@
         setupMIDI();
         setupSampler();
       };
-      ws.onmessage = async ({ data }) => {
+      ws.onmessage = ({ data }) => { signalQueue = signalQueue.then(async () => {
         const msg = JSON.parse(typeof data==='string' ? data : await data.text());
         switch (msg.type) {
           case 'stats':
-            oyentesEl.textContent = `Oyentes conectados: ${msg.clients}`;
-            if (msg.clients >= 2 && !peerStartPromise) {
-              estadoEl.textContent = 'Profesor conectado. Configurando llamada…';
+            roomCount = msg.clients;
+            oyentesEl.textContent = `Oyentes conectados: ${roomCount}`;
+            if (roomCount !== 2) {
+              resetPeer();
+              estadoEl.textContent = roomCount > 2 ? 'Sala ocupada. Usa otro PIN.' : 'Esperando al otro participante…';
+            } else if (!pc) {
+              estadoEl.textContent = 'Preparando conexión directa…';
               await ensurePeerConnection();
             }
             break;
@@ -362,7 +397,10 @@
             updateMicState();
             break;
           case 'signal':
-            if (msg.pin !== pin) return;
+            if (msg.pin !== pin || roomCount !== 2) return;
+            if (typeof msg.talk === 'boolean') {
+              remoteSpeaking = msg.talk; updateMicState(); return;
+            }
             if (msg.offer) {
               // Al recibir la oferta, contestamos
               await ensurePeerConnection();
@@ -377,9 +415,9 @@
             }
             break;
         }
-      };
+      }).catch(e => { console.warn('DreamEcho señalización:',e); estadoEl.textContent = 'No se pudo negociar la conexión. Vuelve a entrar.'; }); };
       ws.onerror = () => { estadoEl.textContent = 'Error en la conexión.'; };
-      ws.onclose = () => { estadoEl.textContent = 'Conexión cerrada.'; };
+      ws.onclose = () => { roomCount = 0; resetPeer(); estadoEl.textContent = 'Conexión cerrada.'; };
     };
   </script>
 </body>
